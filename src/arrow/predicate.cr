@@ -164,6 +164,12 @@ module Arrow
       cols
     end
 
+    def self.collect_columns(predicates : Enumerable(Predicate)) : Set(String)
+      cols = Set(String).new
+      predicates.each(&.collect_columns(cols))
+      cols
+    end
+
     def collect_columns(out_set : Set(String)) : Nil
       case @kind
       when .compare?, .in_list?, .is_null?, .is_not_null?
@@ -173,6 +179,99 @@ module Arrow
         @right.try(&.collect_columns(out_set))
       when .not?
         @left.try(&.collect_columns(out_set))
+      end
+    end
+
+    # Coerces ISO-8601 date/timestamp string literals targeting `Date32` or
+    # `Timestamp` columns in `schema` into their canonical `Int32`/`Int64`
+    # representations so statistics and partition pruners operate uniformly.
+    # Zero-allocation fast path returning `predicates` itself when no rewrite is needed.
+    def self.normalize_for_schema(
+      predicates : Array(Predicate),
+      schema : Arrow::Schema,
+    ) : Array(Predicate)
+      return predicates if predicates.empty?
+      rewritten : Array(Predicate)? = nil
+      predicates.each_with_index do |p, idx|
+        np = p.normalize_for_schema(schema)
+        if rewritten
+          rewritten << np
+        elsif !np.same?(p)
+          arr = Array(Predicate).new(predicates.size)
+          idx.times { |j| arr << predicates[j] }
+          arr << np
+          rewritten = arr
+        end
+      end
+      rewritten || predicates
+    end
+
+    # Coerces ISO-8601 date/timestamp string literals targeting `Date32` or
+    # `Timestamp` columns in `schema` into their canonical `Int32`/`Int64`
+    # representations recursively across `Compare`, `InList`, `And`, `Or`, and `Not`.
+    # Returns `self` unchanged when no rewrite is needed.
+    def normalize_for_schema(schema : Arrow::Schema) : Predicate
+      case @kind
+      when .compare?
+        val = @value
+        return self unless val.is_a?(String)
+        idx = schema.index_of?(@column)
+        return self unless idx
+        dt = schema[idx].data_type
+        return self unless dt.kind.date32? || dt.kind.timestamp?
+        parsed = Predicate.parse_partition_value(val, dt)
+        return self if parsed.nil?
+        Predicate.new(@kind, column: @column, op: @op, value: parsed)
+      when .in_list?
+        vals = @values
+        return self unless vals && !vals.empty?
+        idx = schema.index_of?(@column)
+        return self unless idx
+        dt = schema[idx].data_type
+        return self unless dt.kind.date32? || dt.kind.timestamp?
+        rewritten_vals : Array(PredicateValue)? = nil
+        vals.each_with_index do |v, i|
+          nv = v
+          changed = false
+          if v.is_a?(String)
+            parsed = Predicate.parse_partition_value(v, dt)
+            unless parsed.nil?
+              nv = parsed
+              changed = true
+            end
+          end
+          if rewritten_vals
+            rewritten_vals << nv
+          elsif changed
+            arr = Array(PredicateValue).new(vals.size)
+            i.times { |j| arr << vals[j] }
+            arr << nv
+            rewritten_vals = arr
+          end
+        end
+        return self unless rewritten_vals
+        Predicate.new(@kind, column: @column, values: rewritten_vals, negated: @negated)
+      when .and?
+        l = @left
+        r = @right
+        return self unless l && r
+        nl = l.normalize_for_schema(schema)
+        nr = r.normalize_for_schema(schema)
+        (nl.same?(l) && nr.same?(r)) ? self : Predicate.and(nl, nr)
+      when .or?
+        l = @left
+        r = @right
+        return self unless l && r
+        nl = l.normalize_for_schema(schema)
+        nr = r.normalize_for_schema(schema)
+        (nl.same?(l) && nr.same?(r)) ? self : Predicate.or(nl, nr)
+      when .not?
+        inner = @left
+        return self unless inner
+        ni = inner.normalize_for_schema(schema)
+        ni.same?(inner) ? self : Predicate.not(ni)
+      else
+        self
       end
     end
 

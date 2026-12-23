@@ -84,6 +84,119 @@ describe Arrow::Predicate do
       pred.collect_columns(collected)
       collected.should eq(Set{"existing", "a", "b", "c", "d"})
     end
+
+    it "collects columns across an Enumerable of predicates via .collect_columns" do
+      Arrow::Predicate.collect_columns([] of Arrow::Predicate).should eq(Set(String).new)
+
+      preds = [
+        Arrow::Predicate.eq("id", 1_i64),
+        Arrow::Predicate.in_list("region", ["us", "eu"]).or(Arrow::Predicate.is_null("deleted_at")),
+        Arrow::Predicate.is_not_null("email").not,
+        Arrow::Predicate.always_false,
+      ]
+      Arrow::Predicate.collect_columns(preds).should eq(Set{"id", "region", "deleted_at", "email"})
+
+      tuple_preds = {Arrow::Predicate.gt("a", 1), Arrow::Predicate.lt("b", 2)}
+      Arrow::Predicate.collect_columns(tuple_preds).should eq(Set{"a", "b"})
+    end
+  end
+
+  describe "#normalize_for_schema and .normalize_for_schema" do
+    schema = Arrow::Schema.new([
+      Arrow::Field.new("id", Arrow::DataType.int64),
+      Arrow::Field.new("name", Arrow::DataType.utf8_view),
+      Arrow::Field.new("dt", Arrow::DataType.date32),
+      Arrow::Field.new("ts_s", Arrow::DataType.timestamp(Arrow::TimeUnit::Second)),
+      Arrow::Field.new("ts_ms", Arrow::DataType.timestamp(Arrow::TimeUnit::Millisecond)),
+      Arrow::Field.new("ts_us", Arrow::DataType.timestamp(Arrow::TimeUnit::Microsecond)),
+      Arrow::Field.new("ts_ns", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond)),
+    ])
+
+    it "coerces ISO-8601 Date32 and Timestamp Compare literals cleanly" do
+      d_pred = Arrow::Predicate.gte("dt", "2024-01-15")
+      d_norm = d_pred.normalize_for_schema(schema)
+      d_norm.should_not be(d_pred)
+      d_norm.value.should eq(Arrow::Predicate.parse_partition_value("2024-01-15", Arrow::DataType.date32))
+      d_norm.value.should be_a(Int32)
+
+      # Epoch day integer strings also coerce to Int32
+      d_int_str = Arrow::Predicate.eq("dt", "19737").normalize_for_schema(schema)
+      d_int_str.value.should eq(19737_i32)
+
+      # Already-typed Int32 returns self (zero-alloc fast path)
+      d_already = Arrow::Predicate.eq("dt", 19737_i32)
+      d_already.normalize_for_schema(schema).should be(d_already)
+
+      # Unparseable string returns self unchanged
+      d_bad = Arrow::Predicate.eq("dt", "not-a-date")
+      d_bad.normalize_for_schema(schema).should be(d_bad)
+
+      # Timestamps across all 4 Arrow::TimeUnits
+      Arrow::Predicate.eq("ts_s", "1970-01-01T00:00:05Z").normalize_for_schema(schema).value.should eq(5_i64)
+      Arrow::Predicate.gt("ts_ms", "1970-01-01 00:00:02").normalize_for_schema(schema).value.should eq(2_000_i64)
+      Arrow::Predicate.lte("ts_us", "1970-01-01T00:00:01Z").normalize_for_schema(schema).value.should eq(1_000_000_i64)
+      Arrow::Predicate.lt("ts_ns", "1970-01-01T00:00:01.000000005Z").normalize_for_schema(schema).value.should eq(1_000_000_005_i64)
+    end
+
+    it "coerces InList and NotInList literals on Date32 and Timestamp columns" do
+      jan1 = Arrow::Predicate.parse_partition_value("2024-01-01", Arrow::DataType.date32).as(Int32)
+      jan2 = Arrow::Predicate.parse_partition_value("2024-01-02", Arrow::DataType.date32).as(Int32)
+
+      in_pred = Arrow::Predicate.in_list("dt", ["2024-01-01", jan2, "bad-date"] of Arrow::PredicateValue)
+      in_norm = in_pred.normalize_for_schema(schema)
+      in_norm.negated?.should be_false
+      in_norm.values.should eq([jan1, jan2, "bad-date"] of Arrow::PredicateValue)
+
+      not_in = Arrow::Predicate.not_in_list("ts_s", ["1970-01-01T00:00:05Z", "1970-01-01T00:00:10Z"])
+      not_in_norm = not_in.normalize_for_schema(schema)
+      not_in_norm.negated?.should be_true
+      not_in_norm.values.should eq([5_i64, 10_i64] of Arrow::PredicateValue)
+
+      # Already integer list returns self unchanged
+      already_in = Arrow::Predicate.in_list("dt", [jan1, jan2])
+      already_in.normalize_for_schema(schema).should be(already_in)
+    end
+
+    it "normalizes recursively through And, Or, and Not while preserving identity when unchanged" do
+      p_unchanged = Arrow::Predicate.eq("id", 42_i64)
+        .and(Arrow::Predicate.eq("name", "2024-01-15"))
+        .or(Arrow::Predicate.eq("unknown_col", "2024-01-15").not)
+        .and(Arrow::Predicate.is_null("dt"))
+        .and(Arrow::Predicate.is_not_null("ts_s"))
+        .and(Arrow::Predicate.always_false)
+      p_unchanged.normalize_for_schema(schema).should be(p_unchanged)
+
+      nested = Arrow::Predicate.eq("id", 1_i64)
+        .and(
+          Arrow::Predicate.gte("dt", "1970-01-02")
+            .or(Arrow::Predicate.eq("ts_s", "1970-01-01T00:00:05Z").not)
+        )
+      norm = nested.normalize_for_schema(schema)
+      norm.should_not be(nested)
+      norm.left.should be(nested.left)
+      right_or = norm.right.not_nil!
+      right_or.left.not_nil!.value.should eq(1_i32)
+      right_or.right.not_nil!.left.not_nil!.value.should eq(5_i64)
+    end
+
+    it "provides zero-alloc array fast path in .normalize_for_schema" do
+      empty = [] of Arrow::Predicate
+      Arrow::Predicate.normalize_for_schema(empty, schema).should be(empty)
+
+      no_change = [Arrow::Predicate.eq("id", 10_i64), Arrow::Predicate.eq("name", "2024-01-01")]
+      Arrow::Predicate.normalize_for_schema(no_change, schema).should be(no_change)
+
+      p0 = Arrow::Predicate.eq("id", 10_i64)
+      p1 = Arrow::Predicate.eq("dt", "1970-01-02")
+      p2 = Arrow::Predicate.eq("name", "alice")
+      mixed = [p0, p1, p2]
+      normalized = Arrow::Predicate.normalize_for_schema(mixed, schema)
+      normalized.should_not be(mixed)
+      normalized.size.should eq(3)
+      normalized[0].should be(p0)
+      normalized[1].value.should eq(1_i32)
+      normalized[2].should be(p2)
+    end
   end
 
   describe ".compare_values" do
