@@ -86,15 +86,25 @@ module Arrow
       v
     end
 
+    # AST node variant (`Kind::Compare`, `Kind::InList`, `Kind::And`, etc.).
     getter kind : Kind
+    # Target column name for leaf predicates (`Compare`, `InList`, `IsNull`, `IsNotNull`).
     getter column : String
+    # Binary comparison operator for `Kind::Compare` predicates.
     getter op : PredicateOp
+    # Right-hand scalar literal for `Kind::Compare` predicates.
     getter value : PredicateValue
+    # Literal candidate list for `Kind::InList` predicates.
     getter values : Array(PredicateValue)?
+    # Whether a `Kind::InList` predicate is negated (`NOT IN`).
     getter? negated : Bool
+    # Left child operand for `And`, `Or`, and `Not` predicates.
     getter left : Predicate?
+    # Right child operand for `And` and `Or` predicates.
     getter right : Predicate?
 
+    # Creates a raw `Predicate` AST node. Prefer the factory helpers
+    # (`.eq`, `.gt`, `.in_list`, `.is_null`, `.and`, `.or`, `.not`, `.always_false`).
     def initialize(
       @kind : Kind,
       @column : String = "",
@@ -317,6 +327,7 @@ module Arrow
       end
     end
 
+    # Returns `true` if `self` and `other` represent structurally identical predicate trees.
     def ==(other : Predicate) : Bool
       return true if same?(other)
       @kind == other.kind &&
