@@ -1,6 +1,5 @@
 name: arrow-predicate
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -13,6 +12,10 @@ dependencies:
   arrow-schema:
     github: arrow-cr/arrow-schema
     branch: main
+
+homepage: https://github.com/arrow-cr/arrow-predicate
+repository: https://github.com/arrow-cr/arrow-predicate
+documentation: https://arrow-cr.github.io/arrow-predicate
 
 crystal: '>= 1.22.0'
 license: MIT
