@@ -3,11 +3,17 @@ require "arrow-schema"
 module Arrow
   # Binary comparison operator for pushdown predicates.
   enum PredicateOp : UInt8
+    # Equal (`=`).
     Eq
+    # Not equal (`!=`).
     Neq
+    # Less than (`<`).
     Lt
+    # Less than or equal (`<=`).
     Lte
+    # Greater than (`>`).
     Gt
+    # Greater than or equal (`>=`).
     Gte
 
     # Returns the logical negation of this comparison operator.
@@ -42,15 +48,31 @@ module Arrow
 
   # Canonical pushdown predicate AST shared across Arrow file formats (Parquet,
   # ORC, Vortex, Avro, IPC) and table formats (Delta, Iceberg, DuckLake).
+  #
+  # ```
+  # pred = Arrow::Predicate.gte("price", 10.0).and(
+  #   Arrow::Predicate.in_list("region", ["us-east", "eu-west"])
+  # )
+  # pred.referenced_columns # => Set{"price", "region"}
+  # ```
   class Predicate
+    # Discriminant identifying the AST node variant of a `Predicate`.
     enum Kind : UInt8
+      # Binary comparison between a column and a literal value (`col <op> value`).
       Compare
+      # Set membership test (`col [NOT] IN (v1, v2, ...)`).
       InList
+      # Null check (`col IS NULL`).
       IsNull
+      # Non-null check (`col IS NOT NULL`).
       IsNotNull
+      # Logical conjunction (`left AND right`).
       And
+      # Logical disjunction (`left OR right`).
       Or
+      # Logical negation (`NOT left`).
       Not
+      # Constant unsatisfiable predicate (`FALSE`).
       AlwaysFalse
     end
 
@@ -85,30 +107,37 @@ module Arrow
     )
     end
 
+    # Builds an equality predicate (`column = value`).
     def self.eq(column : String, value : PredicateValue) : Predicate
       new(Kind::Compare, column: column, op: PredicateOp::Eq, value: value)
     end
 
+    # Builds an inequality predicate (`column != value`).
     def self.neq(column : String, value : PredicateValue) : Predicate
       new(Kind::Compare, column: column, op: PredicateOp::Neq, value: value)
     end
 
+    # Builds a less-than predicate (`column < value`).
     def self.lt(column : String, value : PredicateValue) : Predicate
       new(Kind::Compare, column: column, op: PredicateOp::Lt, value: value)
     end
 
+    # Builds a less-than-or-equal predicate (`column <= value`).
     def self.lte(column : String, value : PredicateValue) : Predicate
       new(Kind::Compare, column: column, op: PredicateOp::Lte, value: value)
     end
 
+    # Builds a greater-than predicate (`column > value`).
     def self.gt(column : String, value : PredicateValue) : Predicate
       new(Kind::Compare, column: column, op: PredicateOp::Gt, value: value)
     end
 
+    # Builds a greater-than-or-equal predicate (`column >= value`).
     def self.gte(column : String, value : PredicateValue) : Predicate
       new(Kind::Compare, column: column, op: PredicateOp::Gte, value: value)
     end
 
+    # Builds a set-membership predicate (`column IN (values)` or `NOT IN` when `negated` is `true`).
     def self.in_list(column : String, values : Enumerable, negated : Bool = false) : Predicate
       list = Array(PredicateValue).new
       values.each do |v|
@@ -118,58 +147,71 @@ module Arrow
       new(Kind::InList, column: column, values: list, negated: negated)
     end
 
+    # Builds a negated set-membership predicate (`column NOT IN (values)`).
     def self.not_in_list(column : String, values : Enumerable) : Predicate
       in_list(column, values, negated: true)
     end
 
+    # Builds a null check predicate (`column IS NULL`).
     def self.is_null(column : String) : Predicate
       new(Kind::IsNull, column: column)
     end
 
+    # Builds a non-null check predicate (`column IS NOT NULL`).
     def self.is_not_null(column : String) : Predicate
       new(Kind::IsNotNull, column: column)
     end
 
+    # Builds a logical conjunction (`left AND right`).
     def self.and(left : Predicate, right : Predicate) : Predicate
       new(Kind::And, left: left, right: right)
     end
 
+    # Builds a logical disjunction (`left OR right`).
     def self.or(left : Predicate, right : Predicate) : Predicate
       new(Kind::Or, left: left, right: right)
     end
 
+    # Builds a logical negation (`NOT inner`).
     def self.not(inner : Predicate) : Predicate
       new(Kind::Not, left: inner)
     end
 
+    # Builds a constant-false predicate that prunes every row group / file.
     def self.always_false : Predicate
       new(Kind::AlwaysFalse)
     end
 
+    # Composes `self AND other`.
     def and(other : Predicate) : Predicate
       Predicate.and(self, other)
     end
 
+    # Composes `self OR other`.
     def or(other : Predicate) : Predicate
       Predicate.or(self, other)
     end
 
+    # Composes `NOT self`.
     def not : Predicate
       Predicate.not(self)
     end
 
+    # Returns the set of all column names referenced by this predicate tree.
     def referenced_columns : Set(String)
       cols = Set(String).new
       collect_columns(cols)
       cols
     end
 
+    # Collects all column names referenced across every predicate in `predicates`.
     def self.collect_columns(predicates : Enumerable(Predicate)) : Set(String)
       cols = Set(String).new
       predicates.each(&.collect_columns(cols))
       cols
     end
 
+    # Appends all column names referenced by this predicate tree into `out_set`.
     def collect_columns(out_set : Set(String)) : Nil
       case @kind
       when .compare?, .in_list?, .is_null?, .is_not_null?
