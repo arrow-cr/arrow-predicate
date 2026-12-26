@@ -1,4 +1,7 @@
 require "arrow-schema"
+require "./predicate/column_path"
+require "./predicate/moment"
+require "./predicate/literal"
 
 module Arrow
   # Binary comparison operator for pushdown predicates.
@@ -77,14 +80,10 @@ module Arrow
     end
 
     # Exact Float64 boundary values for `Int128::MIN` (-2^127) and `2^127`.
-    private INT128_MIN_F64     = -170141183460469231731687303715884105728.0
-    private TWO_POW_127_F64    =  170141183460469231731687303715884105728.0
-    private SECONDS_PER_DAY    =                                 86_400_i64
-    private DECIMAL_POW10_U128 = StaticArray(UInt128, 39).new do |i|
-      v = 1_u128
-      i.times { v = v &* 10_u128 }
-      v
-    end
+    private INT128_MIN_F64  = -170141183460469231731687303715884105728.0
+    private TWO_POW_127_F64 =  170141183460469231731687303715884105728.0
+    # All numbers of this many digits fit into an `Int128`.
+    private MAX_INT128_DIGITS = 38
 
     # AST node variant (`Kind::Compare`, `Kind::InList`, `Kind::And`, etc.).
     getter kind : Kind
@@ -234,10 +233,8 @@ module Arrow
       end
     end
 
-    # Coerces ISO-8601 date/timestamp string literals targeting `Date32` or
-    # `Timestamp` columns in `schema` into their canonical `Int32`/`Int64`
-    # representations so statistics and partition pruners operate uniformly.
-    # Zero-allocation fast path returning `predicates` itself when no rewrite is needed.
+    # Applies `#normalize_for_schema` to each of `predicates`, which are combined with AND.
+    # Returns `predicates` itself, without allocating, when no rewrite is needed.
     def self.normalize_for_schema(
       predicates : Array(Predicate),
       schema : Arrow::Schema,
@@ -258,40 +255,47 @@ module Arrow
       rewritten || predicates
     end
 
-    # Coerces ISO-8601 date/timestamp string literals targeting `Date32` or
-    # `Timestamp` columns in `schema` into their canonical `Int32`/`Int64`
-    # representations recursively across `Compare`, `InList`, `And`, `Or`, and `Not`.
-    # Returns `self` unchanged when no rewrite is needed.
+    # Converts literals to the representation in which `schema`'s columns hold their values,
+    # throughout the tree, so that statistics, partition values and rows all compare with them
+    # directly. Returns `self` when no rewrite is needed. Converted are
+    #
+    # - text for `Date32`, `Date64`, `Time32`, `Time64` and `Timestamp` columns, to a number of
+    #   the column's days or ticks;
+    # - text and integers for decimal columns of any width, to the unscaled `Int128` at the
+    #   scale of the column. An `Int128` literal already is one.
+    #
+    # An integer for a date, time or timestamp column counts the units of that column, and
+    # floats stay floats. Dictionary and run-end encoded columns are treated like their values,
+    # and fields of structs, such as `place.city`, like columns; see `ColumnPath`.
+    #
+    # A literal finer than the column's unit falls between two values, and one beyond the range
+    # of the column, such as the year 9999 in nanoseconds, before the first or after the last.
+    # Range comparisons are rewritten to the value next to it with the same meaning. `=`, `!=`
+    # and `IN` have no equivalent and keep the literal.
+    #
+    # ```
+    # schema = Arrow::Schema.new([Arrow::Field.new("price", Arrow::DataType.decimal64(9, 2))])
+    # Arrow::Predicate.gte("price", 5).normalize_for_schema(schema)      # price >= 500 (unscaled)
+    # Arrow::Predicate.lt("price", "4.999").normalize_for_schema(schema) # price <= 499 (unscaled)
+    # ```
     def normalize_for_schema(schema : Arrow::Schema) : Predicate
       case @kind
       when .compare?
-        val = @value
-        return self unless val.is_a?(String)
-        idx = schema.index_of?(@column)
-        return self unless idx
-        dt = schema[idx].data_type
-        return self unless dt.kind.date32? || dt.kind.timestamp?
-        parsed = Predicate.parse_partition_value(val, dt)
-        return self if parsed.nil?
-        Predicate.new(@kind, column: @column, op: @op, value: parsed)
+        return self unless Literal.convertible?(@value)
+        data_type = ColumnPath.data_type?(@column, schema) || return self
+        literal = Literal.convert?(@value, data_type) || return self
+        op = literal.exact? ? @op : literal.range_op?(@op) || return self
+        Predicate.new(@kind, column: @column, op: op, value: literal.value)
       when .in_list?
         vals = @values
         return self unless vals && !vals.empty?
-        idx = schema.index_of?(@column)
-        return self unless idx
-        dt = schema[idx].data_type
-        return self unless dt.kind.date32? || dt.kind.timestamp?
+        dt = ColumnPath.data_type?(@column, schema) || return self
+        return self unless Literal.converts?(dt)
         rewritten_vals : Array(PredicateValue)? = nil
         vals.each_with_index do |v, i|
-          nv = v
-          changed = false
-          if v.is_a?(String)
-            parsed = Predicate.parse_partition_value(v, dt)
-            unless parsed.nil?
-              nv = parsed
-              changed = true
-            end
-          end
+          literal = Literal.convert?(v, dt)
+          changed = literal && literal.exact?
+          nv = literal && changed ? literal.value : v
           if rewritten_vals
             rewritten_vals << nv
           elsif changed
@@ -339,6 +343,9 @@ module Arrow
         @left == other.left &&
         @right == other.right
     end
+
+    # Equal trees have equal hashes.
+    def_hash @kind, @column, @op, @value, @values, @negated, @left, @right
 
     def to_s(io : IO) : Nil
       case @kind
@@ -441,6 +448,10 @@ module Arrow
     # Parses a string-encoded partition value (as stored in Delta, Iceberg, or
     # DuckLake metadata) into a typed `PredicateValue` matching `data_type`.
     # Returns `nil` when `raw` is `nil` or cannot be parsed as `data_type`.
+    #
+    # `Float16` values are read as `Float32`. Dates and times are numbers of the type's unit,
+    # and decimals of any width unscaled `Int128`s, read with or without an exponent; a
+    # `Decimal256` value beyond that range gives `nil`. For dictionary and run-end encoded types, the type of the values counts.
     def self.parse_partition_value(raw : String?, data_type : Arrow::DataType) : PredicateValue
       return nil if raw.nil?
 
@@ -461,21 +472,51 @@ module Arrow
       when .uint16?      then raw.to_u16?
       when .uint32?      then raw.to_u32?
       when .uint64?      then raw.to_u64?
+      when .float16?     then Predicate.round_to_float16(raw.to_f64?)
       when .float32?     then raw.to_f32?
       when .float64?     then raw.to_f64?
       when .utf8_view?   then raw
       when .binary_view? then raw.to_slice
       when .date32?
-        parse_date32_partition(raw)
+        raw.to_i32? || Moment.parse?(raw).try(&.days)
+      when .date64?
+        raw.to_i64? || Moment.parse?(raw).try(&.local_ticks?(time_unit(data_type)))
+      when .time32?
+        raw.to_i32? || Moment.parse_time?(raw).try(&.local_ticks?(time_unit(data_type))).try(&.to_i32)
+      when .time64?
+        raw.to_i64? || Moment.parse_time?(raw).try(&.local_ticks?(time_unit(data_type)))
       when .timestamp?
-        parse_timestamp_partition(raw, data_type.time_unit || Arrow::TimeUnit::Nanosecond)
+        raw.to_i64? || Moment.parse?(raw).try(&.utc_ticks?(time_unit(data_type)))
       when .duration?
         raw.to_i64?
-      when .decimal128?
-        parse_decimal128_partition(raw, data_type.decimal_precision, data_type.decimal_scale)
+      when .decimal32?, .decimal64?, .decimal128?, .decimal256?
+        parse_decimal_partition(raw, data_type.decimal_precision, data_type.decimal_scale)
+      when .fixed_size_binary?
+        raw.to_slice if raw.bytesize == data_type.fixed_byte_width
+      when .dictionary?
+        parse_partition_value(raw, data_type.dict_value_type)
+      when .run_end_encoded?
+        parse_partition_value(raw, data_type.run_value_type)
       else
         nil
       end
+    end
+
+    protected def self.time_unit(data_type : Arrow::DataType) : Arrow::TimeUnit
+      data_type.kind.date64? ? Arrow::TimeUnit::Millisecond : data_type.time_unit || Arrow::TimeUnit::Nanosecond
+    end
+
+    # The nearest `Float16` as a `Float32`, which holds all of them.
+    protected def self.round_to_float16(value : Float64?) : Float32?
+      return nil if value.nil?
+      magnitude = value.abs
+      return value.to_f32! if magnitude.nan? || magnitude.infinite?
+      # Halfway between the largest finite value and the next power of two rounds up.
+      return value.sign * Float32::INFINITY if magnitude >= 65_520.0
+      # Spacing of the values around `magnitude`: 11 significant bits, and none below 2^-24.
+      exponent = magnitude < 2.0 ** -14 ? -14 : Math.ilogb(magnitude)
+      step = 2.0 ** (exponent - 10)
+      ((value / step).round(:ties_even) * step).to_f32
     end
 
     private def self.compare_bytes(a : Bytes, b : Bytes) : Int32
@@ -521,169 +562,12 @@ module Arrow
       neg ? (0_u128 &- mag).to_i128! : mag.to_i128!
     end
 
-    private def self.parse_date32_partition(raw : String) : Int32?
-      if iv = raw.to_i32?
-        return iv
-      end
-      t = Time.parse_utc(raw, "%Y-%m-%d")
-      secs = t.to_unix
-      days = secs >= 0 ? (secs // SECONDS_PER_DAY) : -((-secs + SECONDS_PER_DAY - 1) // SECONDS_PER_DAY)
-      days >= Int32::MIN && days <= Int32::MAX ? days.to_i32 : nil
-    rescue Time::Format::Error
-      nil
-    end
-
-    private def self.parse_timestamp_partition(raw : String, unit : Arrow::TimeUnit) : Int64?
-      if iv = raw.to_i64?
-        return iv
-      end
-      t = parse_utc_timestamp?(raw) || return nil
-      secs = t.to_unix
-      nanos = t.nanosecond.to_i64
-      case unit
-      when .second?      then secs
-      when .millisecond? then secs * 1_000_i64 + (nanos // 1_000_000_i64)
-      when .microsecond? then secs * 1_000_000_i64 + (nanos // 1_000_i64)
-      when .nanosecond?  then secs * 1_000_000_000_i64 + nanos
-      end
-    rescue OverflowError
-      nil
-    end
-
-    private def self.parse_utc_timestamp?(raw : String) : Time?
-      begin
-        return Time.parse_iso8601(raw).to_utc
-      rescue Time::Format::Error
-      end
-      {"%Y-%m-%d %H:%M:%S.%N", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S.%N", "%Y-%m-%dT%H:%M:%S"}.each do |fmt|
-        begin
-          return Time.parse_utc(raw, fmt)
-        rescue Time::Format::Error
-        end
-      end
-      nil
-    end
-
-    private def self.parse_decimal128_partition(raw : String, precision : UInt8, scale : Int8) : Int128?
-      bytes = raw.to_slice
-      s = 0
-      e = bytes.size
-      while s < e && ascii_ws?(bytes[s])
-        s += 1
-      end
-      while e > s && ascii_ws?(bytes[e - 1])
-        e -= 1
-      end
-      return nil if s >= e
-
-      neg = false
-      i = s
-      if bytes[i] == '-'.ord.to_u8
-        neg = true
-        i += 1
-      elsif bytes[i] == '+'.ord.to_u8
-        i += 1
-      end
-      return nil if i >= e
-
-      int_start = i
-      int_end = i
-      frac_start = e
-      frac_end = e
-      seen_dot = false
-      seen_digit = false
-
-      while i < e
-        b = bytes[i]
-        if b == '.'.ord.to_u8
-          return nil if seen_dot
-          seen_dot = true
-          int_end = i
-          frac_start = i + 1
-        elsif b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8
-          seen_digit = true
-        else
-          return nil
-        end
-        i += 1
-      end
-      int_end = e unless seen_dot
-      return nil unless seen_digit
-
-      sc = scale.to_i32
-      max_mag = DECIMAL_POW10_U128[precision.to_i32]
-      max_div10 = (max_mag - 1_u128) // 10_u128
-      frac_len = frac_end - frac_start
-
-      mag = 0_u128
-      if sc >= 0
-        used_frac_end = frac_end
-        used_frac_len = frac_len
-        if frac_len > sc
-          fi = frac_start + sc
-          while fi < frac_end
-            return nil if bytes[fi] != '0'.ord.to_u8
-            fi += 1
-          end
-          used_frac_end = frac_start + sc
-          used_frac_len = sc
-        end
-
-        idx = int_start
-        while idx < int_end
-          d = (bytes[idx] - '0'.ord.to_u8).to_u128
-          return nil if mag > max_div10
-          mag = mag * 10_u128 + d
-          idx += 1
-        end
-        idx = frac_start
-        while idx < used_frac_end
-          d = (bytes[idx] - '0'.ord.to_u8).to_u128
-          return nil if mag > max_div10
-          mag = mag * 10_u128 + d
-          idx += 1
-        end
-        (sc - used_frac_len).times do
-          return nil if mag > max_div10
-          mag = mag * 10_u128
-        end
-      else
-        fi = frac_start
-        while fi < frac_end
-          return nil if bytes[fi] != '0'.ord.to_u8
-          fi += 1
-        end
-        neg_sc = -sc
-        nz = int_start
-        while nz < int_end && bytes[nz] == '0'.ord.to_u8
-          nz += 1
-        end
-        trimmed_len = int_end - nz
-        if trimmed_len > 0
-          return nil if trimmed_len <= neg_sc
-          tz = int_end - neg_sc
-          while tz < int_end
-            return nil if bytes[tz] != '0'.ord.to_u8
-            tz += 1
-          end
-          idx = nz
-          keep_end = int_end - neg_sc
-          while idx < keep_end
-            d = (bytes[idx] - '0'.ord.to_u8).to_u128
-            return nil if mag > max_div10
-            mag = mag * 10_u128 + d
-            idx += 1
-          end
-        end
-      end
-
-      return nil if mag >= max_mag
-      neg ? (0_u128 &- mag).to_i128! : mag.to_i128!
-    end
-
-    @[AlwaysInline]
-    private def self.ascii_ws?(b : UInt8) : Bool
-      b == 0x20_u8 || (b >= 0x09_u8 && b <= 0x0D_u8)
+    private def self.parse_decimal_partition(raw : String, precision : UInt8, scale : Int8) : Int128?
+      literal = Literal.unscaled?(raw.to_slice, scale.to_i32)
+      return nil unless literal && literal.exact?
+      value = literal.value.as(Int128)
+      limit = 10_i128 ** Math.min(precision.to_i32, MAX_INT128_DIGITS)
+      value if -limit < value < limit
     end
   end
 end

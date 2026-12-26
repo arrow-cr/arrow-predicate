@@ -157,6 +157,41 @@ describe Arrow::Predicate do
       already_in.normalize_for_schema(schema).should be(already_in)
     end
 
+    it "keeps the meaning of a literal finer than the timestamp unit" do
+      # 5.5 s lies between ticks 5 and 6.
+      lit = "1970-01-01T00:00:05.5Z"
+      rewritten = {
+        Arrow::Predicate.lt("ts_s", lit)  => Arrow::Predicate.lte("ts_s", 5_i64),
+        Arrow::Predicate.lte("ts_s", lit) => Arrow::Predicate.lte("ts_s", 5_i64),
+        Arrow::Predicate.gt("ts_s", lit)  => Arrow::Predicate.gt("ts_s", 5_i64),
+        Arrow::Predicate.gte("ts_s", lit) => Arrow::Predicate.gt("ts_s", 5_i64),
+      }
+      rewritten.each do |from, to|
+        from.normalize_for_schema(schema).should eq(to)
+        from.not.normalize_for_schema(schema).should eq(to.not)
+      end
+
+      # Neither does a time of day fit a date.
+      Arrow::Predicate.lt("dt", "1970-01-03 12:00:00").normalize_for_schema(schema).should eq(Arrow::Predicate.lte("dt", 2_i32))
+      Arrow::Predicate.gte("dt", "1970-01-03 12:00:00").normalize_for_schema(schema).should eq(Arrow::Predicate.gt("dt", 2_i32))
+      Arrow::Predicate.lt("dt", "1970-01-03 00:00:00").normalize_for_schema(schema).should eq(Arrow::Predicate.lt("dt", 2_i32))
+      same_day = Arrow::Predicate.eq("dt", "1970-01-03 12:00:00")
+      same_day.normalize_for_schema(schema).should be(same_day)
+      Arrow::Predicate.lt("ts_ns", "1970-01-01 00:00:00.0000000051").normalize_for_schema(schema).should eq(Arrow::Predicate.lte("ts_ns", 5_i64))
+
+      # No tick equals the literal, so there is no value to rewrite it to.
+      eq = Arrow::Predicate.eq("ts_s", lit)
+      eq.normalize_for_schema(schema).should be(eq)
+      neq = Arrow::Predicate.neq("ts_s", lit)
+      neq.normalize_for_schema(schema).should be(neq)
+      list = Arrow::Predicate.in_list("ts_s", [lit, "1970-01-01T00:00:07Z"])
+      list.normalize_for_schema(schema).values.should eq([lit, 7_i64] of Arrow::PredicateValue)
+
+      before_epoch = Arrow::Predicate.lt("ts_ms", "1969-12-31T23:59:59.9995Z")
+      before_epoch.normalize_for_schema(schema).should eq(Arrow::Predicate.lte("ts_ms", -1_i64))
+      Arrow::Predicate.eq("ts_ms", lit).normalize_for_schema(schema).value.should eq(5_500_i64)
+    end
+
     it "normalizes recursively through And, Or, and Not while preserving identity when unchanged" do
       p_unchanged = Arrow::Predicate.eq("id", 42_i64)
         .and(Arrow::Predicate.eq("name", "2024-01-15"))
@@ -277,6 +312,54 @@ describe Arrow::Predicate do
   end
 
   describe ".parse_partition_value" do
+    it "reads the forms in which engines write a timestamp" do
+      type = Arrow::DataType.timestamp(Arrow::TimeUnit::Microsecond)
+      noon = Time.utc(2024, 5, 6, 12, 0, 0).to_unix * 1_000_000
+      {
+        "2024-05-06 12:00:00"               => noon,
+        "2024-05-06T12:00:00Z"              => noon,
+        "2024-05-06 12:00:00 UTC"           => noon,
+        "2024-05-06 12:00"                  => noon,
+        "2024-05-06 12:00:00.25"            => noon + 250_000,
+        "2024-05-06 12:00:00,000001"        => noon + 1,
+        "2024-05-06 12:00:00.1234567891234" => noon + 123_456,
+        "2024-05-06 14:00:00+02"            => noon,
+        "2024-05-06 06:30:00-0530"          => noon,
+        "2024-05-06T14:00:00.5+02:00"       => noon + 500_000,
+        "2024-05-06 12:19:32+00:19:32"      => noon,
+        "2024-05-06"                        => noon - 43_200_000_000,
+        "20240506T120000Z"                  => noon,
+        "20240506T1200"                     => noon,
+        "2024-W19-1T12:00:00Z"              => noon,
+        "2024-127T12:00"                    => noon,
+        "2024-05-06T12:00.5Z"               => noon + 30_000_000,
+      }.each do |text, ticks|
+        {text, Arrow::Predicate.parse_partition_value(text, type)}.should eq({text, ticks})
+        day = Arrow::Predicate.parse_partition_value(text, Arrow::DataType.date32)
+        {text, day}.should eq({text, 19_849})
+      end
+      Arrow::Predicate.parse_partition_value("0001-01-01", Arrow::DataType.date32).should eq(-719_162)
+      Arrow::Predicate.parse_partition_value("9999-12-31", Arrow::DataType.date32).should eq(2_932_896)
+      Arrow::Predicate.parse_partition_value("2000-02-29", Arrow::DataType.date32).should eq(11_016)
+    end
+
+    it "takes text for a date or timestamp only as a whole" do
+      [
+        "", "2024", "2024-02-30", "2023-02-29", "2024-13-01", "0000-01-01", "2024-01-00",
+        "2024-05-06x", "0044-03-15 (BC)", "2024-05-06 12:00:00 (BC)", "2024-05-06 24:00:01",
+        "2024-05-06 12:60:00", "2024-05-06 12:00:00+1:00", "2024-05-06 12:00:00 CET",
+        "2024-05-06 12:00:00.", "2024-05-0612:00:00", "20240506T120000-29:59", "2024-W53-1", "2024-W00-1", "2024-W19-8", "2023-366",
+        "2024-367", " 2024-05-06", "infinity", "2024-05-06 12:00:00Z\0",
+      ].each do |text|
+        types = [Arrow::DataType.date32] + Arrow::TimeUnit.values.map { |unit| Arrow::DataType.timestamp(unit) }
+        types.each do |type|
+          value = Arrow::Predicate.parse_partition_value(text, type)
+          next if text == "2024" && value == 2024 # a number of days or ticks
+          {text, value}.should eq({text, nil})
+        end
+      end
+    end
+
     it "parses primitive, string, binary, temporal, and decimal partition values" do
       Arrow::Predicate.parse_partition_value(nil, Arrow::DataType.int64).should be_nil
       Arrow::Predicate.parse_partition_value("true", Arrow::DataType.boolean).should eq(true)
@@ -338,5 +421,45 @@ describe Arrow::Predicate do
       Arrow::Predicate.always_false.to_s.should eq("FALSE")
       Arrow::Predicate.lt("z", 5).not.to_s.should eq("NOT (z < 5)")
     end
+  end
+end
+
+describe Arrow::Predicate::ColumnPath do
+  int = Arrow::DataType.int64
+  money = Arrow::DataType.decimal64(9, 2)
+  inner = Arrow::DataType.struct_type([Arrow::Field.new("x", money, nullable: false), Arrow::Field.new("y.z", int)])
+  schema = Arrow::Schema.new([
+    Arrow::Field.new("s", Arrow::DataType.struct_type([Arrow::Field.new("t", inner, nullable: false), Arrow::Field.new("t.x", int), Arrow::Field.new("x", int)]), nullable: false),
+    Arrow::Field.new("s.x", Arrow::DataType.utf8_view),
+    Arrow::Field.new("n", inner),
+    Arrow::Field.new("l", Arrow::DataType.list(inner)),
+  ])
+
+  it "finds columns and fields of structs by name" do
+    {
+      "n.x"     => {["n", "x"], money, true},
+      "n.y.z"   => {["n", "y.z"], int, true},
+      "s.t.y.z" => {["s", "t", "y.z"], int, true},
+      # A column comes first.
+      "s.x" => {["s.x"], Arrow::DataType.utf8_view, true},
+    }.each do |name, (names, type, nullable)|
+      found = Arrow::Predicate::ColumnPath.find?(name, schema).not_nil!
+      {found.names, found.data_type, found.nullable?}.should eq({names, type, nullable})
+      Arrow::Predicate::ColumnPath.data_type?(name, schema).should eq(type)
+    end
+    # Two ways, lists, and nothing at all.
+    {"s.t.x", "l.x", "l.element.x", "n.", ".", "n.x.", "x", "n.a", ""}.each do |name|
+      Arrow::Predicate::ColumnPath.find?(name, schema).should be_nil
+      Arrow::Predicate::ColumnPath.data_type?(name, schema).should be_nil
+    end
+    required = Arrow::Schema.new([Arrow::Field.new("n", inner, nullable: false)])
+    Arrow::Predicate::ColumnPath.find?("n.x", required).not_nil!.nullable?.should be_false
+  end
+
+  it "gives literals the type of a field" do
+    Arrow::Predicate.lt("n.x", "4.999").normalize_for_schema(schema).should eq(Arrow::Predicate.lte("n.x", 499_i128))
+    Arrow::Predicate.in_list("n.x", [5]).normalize_for_schema(schema).should eq(Arrow::Predicate.in_list("n.x", [500_i128]))
+    unknown = Arrow::Predicate.eq("s.t.x", 5)
+    unknown.normalize_for_schema(schema).should be(unknown)
   end
 end
